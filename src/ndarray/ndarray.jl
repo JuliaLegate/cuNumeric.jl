@@ -149,9 +149,14 @@ function Base.copyto!(dest::NDArray{T}, src::NDArray{T}) where {T}
     length(src) == length(dest) || throw(DimensionMismatch("source and destination lengths differ"))
     isempty(src) && return dest
     dest === src && return dest
-    nda_overlaps(dest, src) && return _copyto_owned!(dest, copy(src))
-    size(dest) == size(src) || return _copyto_shape_mismatch!(dest, src)
-    nda_assign(dest, src)
+    # Return dest directly so recursive shape helpers cannot widen its inferred type.
+    if nda_overlaps(dest, src)
+        _copyto_owned!(dest, copy(src))
+    elseif size(dest) == size(src)
+        nda_assign(dest, src)
+    else
+        _copyto_shape_mismatch!(dest, src)
+    end
     return dest
 end
 
