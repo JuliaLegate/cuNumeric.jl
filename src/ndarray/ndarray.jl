@@ -149,9 +149,14 @@ function Base.copyto!(dest::NDArray{T}, src::NDArray{T}) where {T}
     length(src) == length(dest) || throw(DimensionMismatch("source and destination lengths differ"))
     isempty(src) && return dest
     dest === src && return dest
-    nda_overlaps(dest, src) && return _copyto_owned!(dest, copy(src))
-    size(dest) == size(src) || return _copyto_owned!(dest, _copy_reshape(src, size(dest)))
-    nda_assign(dest, src)
+    # Return dest directly so recursive shape helpers cannot widen its inferred type.
+    if nda_overlaps(dest, src)
+        _copyto_owned!(dest, copy(src))
+    elseif size(dest) == size(src)
+        nda_assign(dest, src)
+    else
+        _copyto_shape_mismatch!(dest, src)
+    end
     return dest
 end
 
@@ -161,10 +166,31 @@ function _copyto_owned!(dest::NDArray, src::NDArray)
         if size(dest) == size(src)
             nda_assign(dest, src)
         else
-            _copyto_owned!(dest, _copy_reshape(src, size(dest)))
+            _copyto_shape_mismatch!(dest, src)
         end
     finally
         destroy!(src)
+    end
+    return dest
+end
+
+# Called only after overlap handling, when the shapes differ.
+function _copyto_shape_mismatch!(dest::NDArray, src::NDArray)
+    if filter(!=(1), size(dest)) != filter(!=(1), size(src))
+        return _copyto_owned!(dest, _copy_reshape(src, size(dest)))
+    end
+    # Singleton axes do not affect element order. Project them out of both
+    # stores instead of imposing reshape restrictions on Legate partitions.
+    squeezed_dest = nda_squeeze(dest, Int32[])
+    try
+        squeezed_src = nda_squeeze(src, Int32[])
+        try
+            nda_assign(squeezed_dest, squeezed_src)
+        finally
+            destroy!(squeezed_src)
+        end
+    finally
+        destroy!(squeezed_dest)
     end
     return dest
 end
