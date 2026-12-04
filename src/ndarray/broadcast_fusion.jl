@@ -492,6 +492,8 @@ end
 _always_inline(::SingleBroadcastKernel) = false
 _always_inline(::MultiBroadcastKernel) = true
 
+include("broadcast_tiling.jl")
+
 const _BROADCAST_PLAN_CACHE = Dict{Any,Any}()
 const _BROADCAST_VARIANT_CACHE = Dict{Any,Any}()
 const _BROADCAST_CACHE_LOCK = ReentrantLock()
@@ -539,6 +541,7 @@ end
 
 function _broadcast_plan(spec, arrays::Tuple, policy::BroadcastOffsetPolicy)
     policy = _effective_offset_policy(policy, arrays)
+    spec = _broadcast_launch_spec(spec, size(first(arrays)))
     argtypes = map(map_cuda_type, typeof.(arrays))
     key = (typeof(spec), argtypes, typeof(policy))
     lock(_BROADCAST_CACHE_LOCK) do
