@@ -7,6 +7,10 @@ using Test, cuNumeric
             values = T === Bool ? Bool[isodd(i) for i in 1:24] : T.(1:24)
             for (sdims, ddims) in (((5, 5), (25,)), ((6,), (2, 3)),
                                   ((2, 3), (3, 2)), ((2, 3, 4), (4, 6)),
+                                  ((6,), (1, 6)), ((1, 6), (6,)),
+                                  ((6, 1), (1, 6)), ((2, 1, 3), (1, 2, 3)),
+                                  ((2, 1, 3), (2, 3, 1)), ((1, 2, 3), (2, 3)),
+                                  ((1, 2, 1), (2,)), ((1, 1), (1,)),
                                   ((), (1, 1)), ((1,), ()), ((0, 3), (0, 2)))
                 n = prod(sdims)
                 vals = n == 25 ? vcat(values, one(T)) : values[1:n]
@@ -54,6 +58,33 @@ using Test, cuNumeric
         dest, source = view(a, :, 2:3), view(a, 1:2, 1:3)
         @test (@inferred copyto!(dest, source)) === dest
         @test Array(a) == host
+
+        # Overlap handling must also use the singleton path at higher ranks.
+        host = reshape(Float32.(1:12), 3, 1, 4)
+        a = NDArray(host)
+        expected = copy(host)
+        copyto!(view(expected, 2:3, :, :), copy(view(host, 1:2, 1, :)))
+        dest, source = view(a, 2:3, :, :), view(a, 1:2, 1, :)
+        @test (@inferred copyto!(dest, source)) === dest
+        @test Array(a) == expected
+        foreach(cuNumeric.destroy!, (dest, source, a))
+    end
+end
+
+@testset "Slice assignment with singleton axes and overlap" begin
+    allowscalar(false)
+    for (destinds, srcinds) in (((1, 2:5), (1, 1:4)),
+                               ((1, 1:4), (1, 2:5)),
+                               ((2:5, 1), (1:4, 1)),
+                               ((1:4, 1), (2:5, 1)))
+        host = reshape(Float32.(1:25), 5, 5)
+        a = copy(NDArray(host))
+        host[destinds...] = host[srcinds...]
+        source = a[srcinds...]
+        a[destinds...] = source
+        cuNumeric.destroy!(source)
+        @test Array(a) == host
+        cuNumeric.destroy!(a)
     end
 end
 
