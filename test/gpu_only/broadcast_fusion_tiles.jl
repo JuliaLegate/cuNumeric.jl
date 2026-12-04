@@ -17,8 +17,8 @@ using cuNumeric, Test, Random
     @test !cuNumeric._broadcast_grid_fits((8, 8), 0)
     spec = cuNumeric.SingleBroadcastKernel(+, (), (), Val(2))
     selected = cuNumeric._broadcast_launch_spec(spec, (8, 8))
-    @test (selected isa cuNumeric.TiledBroadcastKernel) == (cuNumeric._BROADCAST_TILE_ITEMS > 0)
-    @test cuNumeric._broadcast_launch_spec(spec, (65535 * 8 + 1, 1)) === spec
+    @test selected.coverage === Val(cuNumeric._BROADCAST_TILED_LAUNCH)
+    @test cuNumeric._broadcast_launch_spec(spec, (65535 * 8 + 1, 1)).coverage === Val(false)
 end
 
 _tile_affine(x, y) = x * oftype(x, 2) + y
