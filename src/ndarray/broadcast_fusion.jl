@@ -417,14 +417,29 @@ end
 
 function _broadcast_plan(spec, arrays::Tuple, policy::BroadcastOffsetPolicy)
     policy = _effective_offset_policy(policy, arrays)
-    spec = _broadcast_launch_spec(spec, size(first(arrays)))
+    launch_spec = _broadcast_launch_spec(spec, size(first(arrays)))
+    return _broadcast_plan_for_launch(launch_spec, arrays, policy)
+end
+
+# Keep the cache key concrete after choosing one of the two coverage types.
+@noinline function _broadcast_plan_for_launch(
+    spec::S, arrays::Tuple, policy::P
+) where {S,P<:BroadcastOffsetPolicy}
     argtypes = map(map_cuda_type, typeof.(arrays))
-    key = (typeof(spec), argtypes, typeof(policy))
+    key = (S, argtypes, P)
     lock(_BROADCAST_CACHE_LOCK) do
         return get!(_BROADCAST_PLAN_CACHE, key) do
-            return _build_broadcast_plan(spec, argtypes, policy)
+            return _broadcast_plan_miss(spec, argtypes, policy)
         end
     end
+end
+
+# A cache miss compiles only the selected coverage variant. Do not infer the
+# compiler pipeline speculatively for both possible coverage types at a call site.
+@noinline Base.@nospecializeinfer function _broadcast_plan_miss(
+    @nospecialize(spec), @nospecialize(argtypes), @nospecialize(policy)
+)
+    return _build_broadcast_plan(spec, argtypes, policy)
 end
 
 # Fused-broadcast introspection. Set `cuNumeric.BCAST_FUSION_DEBUG[] = true` to
@@ -836,12 +851,6 @@ end
 @inline _take(args::Tuple, ::Val{N}) where {N} = ntuple(i -> getfield(args, i), Val(N))
 @inline _drop(args::Tuple, ::Val{0}) = args
 @inline _drop(args::Tuple, ::Val{N}) where {N} = _drop(Base.tail(args), Val(N - 1))
-
-# Dimension-dispatched (mirrors the single-output linear/cartesian kernels).
-# `args` = (outputs[1:NOUT]..., runtime_args...); bounds from the first output.
-
-
-# 1-D and any other rank: linear indexing (matches the single-output default).
 
 # Flatten a segment and classify its leaves, deduping NDArrays into shared
 # `runtime_args` and static leaves into shared `static_args`.
