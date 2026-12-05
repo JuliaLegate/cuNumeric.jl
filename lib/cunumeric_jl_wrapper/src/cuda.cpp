@@ -341,6 +341,11 @@ static inline void align8(char *&ptr) {
 // with the work. Export this width so Julia can prove complete tile coverage.
 static constexpr std::uint32_t broadcast_items_per_thread = 8;
 
+// CUDA per-axis launch limits.
+static constexpr std::uint64_t cuda_max_grid_x = 2147483647;
+static constexpr std::uint64_t cuda_max_grid_yz = 65535;
+static constexpr std::uint64_t cuda_max_block_z = 64;
+
 static void broadcast_launch_dims_from_tile(PTXLaunchParams &lp,
                                             const legate::PhysicalArray &out) {
   const std::uint32_t budget = std::max(lp.tx, 1u);
@@ -365,8 +370,8 @@ static void broadcast_launch_dims_from_tile(PTXLaunchParams &lp,
     lp.ty = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(budget / lp.tx, rows));
     lp.tz = 1;
-    lp.bx = blocks(cols, lp.tx, 2147483647);
-    lp.by = blocks(rows, lp.ty * broadcast_items_per_thread, 65535);
+    lp.bx = blocks(cols, lp.tx, cuda_max_grid_x);
+    lp.by = blocks(rows, lp.ty * broadcast_items_per_thread, cuda_max_grid_yz);
     lp.bz = 1;
 
 #ifdef CUDA_DEBUG
@@ -392,10 +397,10 @@ static void broadcast_launch_dims_from_tile(PTXLaunchParams &lp,
         static_cast<std::uint32_t>(std::min<std::uint64_t>(yz_budget, dim2));
     const std::uint32_t z_budget = yz_budget / lp.ty;
     lp.tz = static_cast<std::uint32_t>(
-        std::min<std::uint64_t>({z_budget, dim1, 64}));
-    lp.bx = blocks(dim3, lp.tx, 2147483647);
-    lp.by = blocks(dim2, lp.ty * broadcast_items_per_thread, 65535);
-    lp.bz = blocks(dim1, lp.tz, 65535);
+        std::min<std::uint64_t>({z_budget, dim1, cuda_max_block_z}));
+    lp.bx = blocks(dim3, lp.tx, cuda_max_grid_x);
+    lp.by = blocks(dim2, lp.ty * broadcast_items_per_thread, cuda_max_grid_yz);
+    lp.bz = blocks(dim1, lp.tz, cuda_max_grid_yz);
 
 #ifdef CUDA_DEBUG
     std::cerr << "[RunPTXBroadcastTask] local shape=" << dim1 << "x" << dim2
@@ -436,7 +441,7 @@ static void broadcast_launch_dims_from_tile(PTXLaunchParams &lp,
 
   const std::uint32_t threads =
       static_cast<std::uint32_t>(std::min<std::uint64_t>(budget, volume));
-  lp.bx = blocks(volume, threads * broadcast_items_per_thread, 2147483647);
+  lp.bx = blocks(volume, threads * broadcast_items_per_thread, cuda_max_grid_x);
   lp.by = 1;
   lp.bz = 1;
   lp.tx = threads;
