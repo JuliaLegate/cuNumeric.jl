@@ -127,135 +127,6 @@ end
 
 ##############
 
-@inline function _broadcast_linear_work_id()
-    return (Int(CUDACore.blockIdx().x) - 1) * Int(CUDACore.blockDim().x) +
-           Int(CUDACore.threadIdx().x)
-end
-
-# Widen before multiplying. C++ caps the grid; loops must still visit every element.
-@inline _broadcast_grid_stride(axis) =
-    Int(getproperty(CUDACore.gridDim(), axis)) * Int(getproperty(CUDACore.blockDim(), axis))
-
-function make_linear_kernel(
-    dest, bc::Base.Broadcast.Broadcasted, arg_plan, static_args, policy::FixedOffsets
-)
-    f = bc.f
-
-    @kernel unsafe_indices = true function broadcast_kernel_linear_splat(dest, runtime_args...)
-        I = _broadcast_linear_work_id()
-        while I <= length(dest)
-            @inbounds args_modified = _materialize_broadcast_args(
-                arg_plan, runtime_args, static_args, I, policy
-            )
-            @inbounds _broadcast_store!(
-                policy, dest, Base.Broadcast._broadcast_getindex_evalf(f, args_modified...), I
-            )
-            I += _broadcast_grid_stride(:x)
-        end
-    end
-
-    return broadcast_kernel_linear_splat
-end
-
-@inline function _broadcast_cartesian_work_id()
-    row =
-        (Int(CUDACore.blockIdx().y) - 1) * Int(CUDACore.blockDim().y) +
-        Int(CUDACore.threadIdx().y)
-    col =
-        (Int(CUDACore.blockIdx().x) - 1) * Int(CUDACore.blockDim().x) +
-        Int(CUDACore.threadIdx().x)
-    return CartesianIndex(row, col)
-end
-
-function make_cartesian_kernel(
-    dest, bc::Base.Broadcast.Broadcasted, arg_plan, static_args, policy::FixedOffsets
-)
-    f = bc.f
-
-    @kernel unsafe_indices = true function broadcast_kernel_cartesian_splat(
-        dest, runtime_args...
-    )
-        start = _broadcast_cartesian_work_id()
-        I = start
-        while I[2] <= size(dest, 2)
-            while I[1] <= size(dest, 1)
-                @inbounds args_modified = _materialize_broadcast_args(
-                    arg_plan, runtime_args, static_args, I, policy
-                )
-                @inbounds _broadcast_store!(
-                    policy, dest, Base.Broadcast._broadcast_getindex_evalf(f, args_modified...), I
-                )
-                I += CartesianIndex(_broadcast_grid_stride(:y), 0)
-            end
-            I = CartesianIndex(start[1], I[2] + _broadcast_grid_stride(:x))
-        end
-    end
-
-    return broadcast_kernel_cartesian_splat
-end
-
-@inline function _broadcast_cartesian_work_id_3d()
-    i =
-        (Int(CUDACore.blockIdx().z) - 1) * Int(CUDACore.blockDim().z) +
-        Int(CUDACore.threadIdx().z)
-    j =
-        (Int(CUDACore.blockIdx().y) - 1) * Int(CUDACore.blockDim().y) +
-        Int(CUDACore.threadIdx().y)
-    k =
-        (Int(CUDACore.blockIdx().x) - 1) * Int(CUDACore.blockDim().x) +
-        Int(CUDACore.threadIdx().x)
-    return CartesianIndex(i, j, k)
-end
-
-function make_cartesian_kernel_3d(
-    dest, bc::Base.Broadcast.Broadcasted, arg_plan, static_args, policy::FixedOffsets
-)
-    f = bc.f
-
-    @kernel unsafe_indices = true function broadcast_kernel_cartesian_3d_splat(
-        dest, runtime_args...
-    )
-        start = _broadcast_cartesian_work_id_3d()
-        I = start
-        while I[3] <= size(dest, 3)
-            while I[2] <= size(dest, 2)
-                while I[1] <= size(dest, 1)
-                    @inbounds args_modified = _materialize_broadcast_args(
-                        arg_plan, runtime_args, static_args, I, policy
-                    )
-                    @inbounds _broadcast_store!(policy, dest,
-                        Base.Broadcast._broadcast_getindex_evalf(
-                            f, args_modified...
-                        ), I)
-                    I += CartesianIndex(_broadcast_grid_stride(:z), 0, 0)
-                end
-                I = CartesianIndex(start[1], I[2] + _broadcast_grid_stride(:y), I[3])
-            end
-            I = CartesianIndex(start[1], start[2], I[3] + _broadcast_grid_stride(:x))
-        end
-    end
-
-    return broadcast_kernel_cartesian_3d_splat
-end
-
-function make_broadcast_kernel(
-    dest::Val{2}, bc::Base.Broadcast.Broadcasted, arg_plan, static_args, policy::FixedOffsets
-)
-    return make_cartesian_kernel(dest, bc, arg_plan, static_args, policy)
-end
-
-function make_broadcast_kernel(
-    dest::Val{3}, bc::Base.Broadcast.Broadcasted, arg_plan, static_args, policy::FixedOffsets
-)
-    return make_cartesian_kernel_3d(dest, bc, arg_plan, static_args, policy)
-end
-
-function make_broadcast_kernel(
-    dest, bc::Base.Broadcast.Broadcasted, arg_plan, static_args, policy::FixedOffsets
-)
-    return make_linear_kernel(dest, bc, arg_plan, static_args, policy)
-end
-
 # Every NDArray leaf must match `dest` shape. Shape-mismatched broadcasts
 # (e.g. matrix .+ vector) are handled by the unfused path.
 #
@@ -439,6 +310,18 @@ function _threads_from_occupancy(
     config = CUDACore.launch_configuration(host_kernel.fun; max_threads=prod(ndrange))
     threads = Int(config.threads)
 
+    # CUDA may prefer a large block when several sizes have equal occupancy.
+    # Prefer the smallest tied size so bounded tiles can be scheduled more
+    # evenly across SMs. These are resource queries, not timed kernel trials.
+    target = CUDACore.active_blocks(host_kernel.fun, threads) * threads
+    warp = Int(CUDACore.attribute(CUDACore.device(), CUDACore.DEVICE_ATTRIBUTE_WARP_SIZE))
+    for candidate in warp:warp:threads
+        if CUDACore.active_blocks(host_kernel.fun, candidate) * candidate >= target
+            threads = candidate
+            break
+        end
+    end
+
     # Bake ctx workitems to the occupancy budget so KA metadata stays consistent
     # with the thread count we pass to the device as a budget.
     workgroupsize = CUDACore.CUDAKernels.threads_to_workgroupsize(threads, ndrange)
@@ -482,15 +365,10 @@ struct MultiBroadcastKernel{S,A,N}
     rank::Val{N}
 end
 
-function _broadcast_kernel(s::SingleBroadcastKernel, p::FixedOffsets)
-    bc = Base.Broadcast.Broadcasted(s.f, ())
-    return make_broadcast_kernel(s.rank, bc, s.args, s.static_args, p)
-end
-function _broadcast_kernel(s::MultiBroadcastKernel, p::FixedOffsets)
-    return make_multi_output_kernel(s.segments, Val(length(s.segments)), s.static_args, s.rank, p)
-end
 _always_inline(::SingleBroadcastKernel) = false
 _always_inline(::MultiBroadcastKernel) = true
+
+include("broadcast_tiling.jl")
 
 const _BROADCAST_PLAN_CACHE = Dict{Any,Any}()
 const _BROADCAST_VARIANT_CACHE = Dict{Any,Any}()
@@ -539,13 +417,29 @@ end
 
 function _broadcast_plan(spec, arrays::Tuple, policy::BroadcastOffsetPolicy)
     policy = _effective_offset_policy(policy, arrays)
+    launch_spec = _broadcast_launch_spec(spec, size(first(arrays)))
+    return _broadcast_plan_for_launch(launch_spec, arrays, policy)
+end
+
+# Keep the cache key concrete after choosing one of the two coverage types.
+@noinline function _broadcast_plan_for_launch(
+    spec::S, arrays::Tuple, policy::P
+) where {S,P<:BroadcastOffsetPolicy}
     argtypes = map(map_cuda_type, typeof.(arrays))
-    key = (typeof(spec), argtypes, typeof(policy))
+    key = (S, argtypes, P)
     lock(_BROADCAST_CACHE_LOCK) do
         return get!(_BROADCAST_PLAN_CACHE, key) do
-            return _build_broadcast_plan(spec, argtypes, policy)
+            return _broadcast_plan_miss(spec, argtypes, policy)
         end
     end
+end
+
+# A cache miss compiles only the selected coverage variant. Do not infer the
+# compiler pipeline speculatively for both possible coverage types at a call site.
+@noinline Base.@nospecializeinfer function _broadcast_plan_miss(
+    @nospecialize(spec), @nospecialize(argtypes), @nospecialize(policy)
+)
+    return _build_broadcast_plan(spec, argtypes, policy)
 end
 
 # Fused-broadcast introspection. Set `cuNumeric.BCAST_FUSION_DEBUG[] = true` to
@@ -957,69 +851,6 @@ end
 @inline _take(args::Tuple, ::Val{N}) where {N} = ntuple(i -> getfield(args, i), Val(N))
 @inline _drop(args::Tuple, ::Val{0}) = args
 @inline _drop(args::Tuple, ::Val{N}) where {N} = _drop(Base.tail(args), Val(N - 1))
-
-# Dimension-dispatched (mirrors the single-output linear/cartesian kernels).
-# `args` = (outputs[1:NOUT]..., runtime_args...); bounds from the first output.
-function make_multi_output_kernel(
-    segs, ::Val{NOUT}, static_args, ::Val{2}, policy::FixedOffsets
-) where {NOUT}
-    @kernel unsafe_indices = true function broadcast_kernel_multi_2d(args...)
-        start = _broadcast_cartesian_work_id()
-        I = start
-        dest = getfield(args, 1)
-        @inbounds while I[2] <= size(dest, 2)
-            while I[1] <= size(dest, 1)
-                _run_segments(
-                    segs, _take(args, Val(NOUT)), _drop(args, Val(NOUT)), static_args, (),
-                    I, policy,
-                )
-                I += CartesianIndex(_broadcast_grid_stride(:y), 0)
-            end
-            I = CartesianIndex(start[1], I[2] + _broadcast_grid_stride(:x))
-        end
-    end
-    return broadcast_kernel_multi_2d
-end
-
-function make_multi_output_kernel(
-    segs, ::Val{NOUT}, static_args, ::Val{3}, policy::FixedOffsets
-) where {NOUT}
-    @kernel unsafe_indices = true function broadcast_kernel_multi_3d(args...)
-        start = _broadcast_cartesian_work_id_3d()
-        I = start
-        dest = getfield(args, 1)
-        @inbounds while I[3] <= size(dest, 3)
-            while I[2] <= size(dest, 2)
-                while I[1] <= size(dest, 1)
-                    _run_segments(
-                        segs, _take(args, Val(NOUT)), _drop(args, Val(NOUT)), static_args, (),
-                        I, policy,
-                    )
-                    I += CartesianIndex(_broadcast_grid_stride(:z), 0, 0)
-                end
-                I = CartesianIndex(start[1], I[2] + _broadcast_grid_stride(:y), I[3])
-            end
-            I = CartesianIndex(start[1], start[2], I[3] + _broadcast_grid_stride(:x))
-        end
-    end
-    return broadcast_kernel_multi_3d
-end
-
-# 1-D and any other rank: linear indexing (matches the single-output default).
-function make_multi_output_kernel(
-    segs, ::Val{NOUT}, static_args, ::Val, policy::FixedOffsets
-) where {NOUT}
-    @kernel unsafe_indices = true function broadcast_kernel_multi_linear(args...)
-        I = _broadcast_linear_work_id()
-        @inbounds while I <= length(getfield(args, 1))
-            _run_segments(
-                segs, _take(args, Val(NOUT)), _drop(args, Val(NOUT)), static_args, (), I, policy
-            )
-            I += _broadcast_grid_stride(:x)
-        end
-    end
-    return broadcast_kernel_multi_linear
-end
 
 # Flatten a segment and classify its leaves, deduping NDArrays into shared
 # `runtime_args` and static leaves into shared `static_args`.

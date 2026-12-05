@@ -337,30 +337,14 @@ static inline void align8(char *&ptr) {
 //   CuStridedDeviceArray) val < 0 → scalar at index -(val + 1) in
 //   trailing scalars
 
-// Limit the grid to a few waves of resident blocks. Broadcast kernels
-// grid-stride, so each thread then loops over many elements and amortizes its
-// per-argument setup instead of paying it for a single element.
-static void cap_broadcast_blocks(PTXLaunchParams &lp) {
-  // 4 "waves" is pretty arbitrary. This could be tuned. 
-  constexpr std::uint64_t waves = 4; 
-  int per_sm = 0, sms = 0;
-  CUdevice dev;
-  if (cuOccupancyMaxActiveBlocksPerMultiprocessor(
-          &per_sm, lp.func, lp.tx * lp.ty * lp.tz, 0) != CUDA_SUCCESS ||
-      cuCtxGetDevice(&dev) != CUDA_SUCCESS ||
-      cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-                           dev) != CUDA_SUCCESS ||
-      per_sm <= 0 || sms <= 0)
-    return;
-  const std::uint64_t target = waves * per_sm * sms;
-  const auto cap = [](std::uint32_t b, std::uint64_t limit) {
-    return static_cast<std::uint32_t>(
-        std::min<std::uint64_t>(b, std::max<std::uint64_t>(1, limit)));
-  };
-  lp.bx = cap(lp.bx, target);
-  lp.by = cap(lp.by, target / lp.bx);
-  lp.bz = cap(lp.bz, target / (std::uint64_t(lp.bx) * lp.by));
-}
+// Reuse each thread for a bounded neighboring tile, with a grid that grows
+// with the work. Export this width so Julia can prove complete tile coverage.
+static constexpr std::uint32_t broadcast_items_per_thread = 8;
+
+// CUDA per-axis launch limits.
+static constexpr std::uint64_t cuda_max_grid_x = 2147483647;
+static constexpr std::uint64_t cuda_max_grid_yz = 65535;
+static constexpr std::uint64_t cuda_max_block_z = 64;
 
 static void broadcast_launch_dims_from_tile(PTXLaunchParams &lp,
                                             const legate::PhysicalArray &out) {
@@ -386,10 +370,9 @@ static void broadcast_launch_dims_from_tile(PTXLaunchParams &lp,
     lp.ty = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(budget / lp.tx, rows));
     lp.tz = 1;
-    lp.bx = blocks(cols, lp.tx, 2147483647);
-    lp.by = blocks(rows, lp.ty, 65535);
+    lp.bx = blocks(cols, lp.tx, cuda_max_grid_x);
+    lp.by = blocks(rows, lp.ty * broadcast_items_per_thread, cuda_max_grid_yz);
     lp.bz = 1;
-    cap_broadcast_blocks(lp);
 
 #ifdef CUDA_DEBUG
     std::cerr << "[RunPTXBroadcastTask] local shape=" << rows << "x" << cols
@@ -414,11 +397,10 @@ static void broadcast_launch_dims_from_tile(PTXLaunchParams &lp,
         static_cast<std::uint32_t>(std::min<std::uint64_t>(yz_budget, dim2));
     const std::uint32_t z_budget = yz_budget / lp.ty;
     lp.tz = static_cast<std::uint32_t>(
-        std::min<std::uint64_t>({z_budget, dim1, 64}));
-    lp.bx = blocks(dim3, lp.tx, 2147483647);
-    lp.by = blocks(dim2, lp.ty, 65535);
-    lp.bz = blocks(dim1, lp.tz, 65535);
-    cap_broadcast_blocks(lp);
+        std::min<std::uint64_t>({z_budget, dim1, cuda_max_block_z}));
+    lp.bx = blocks(dim3, lp.tx, cuda_max_grid_x);
+    lp.by = blocks(dim2, lp.ty * broadcast_items_per_thread, cuda_max_grid_yz);
+    lp.bz = blocks(dim1, lp.tz, cuda_max_grid_yz);
 
 #ifdef CUDA_DEBUG
     std::cerr << "[RunPTXBroadcastTask] local shape=" << dim1 << "x" << dim2
@@ -459,13 +441,12 @@ static void broadcast_launch_dims_from_tile(PTXLaunchParams &lp,
 
   const std::uint32_t threads =
       static_cast<std::uint32_t>(std::min<std::uint64_t>(budget, volume));
-  lp.bx = blocks(volume, threads, 2147483647);
+  lp.bx = blocks(volume, threads * broadcast_items_per_thread, cuda_max_grid_x);
   lp.by = 1;
   lp.bz = 1;
   lp.tx = threads;
   lp.ty = 1;
   lp.tz = 1;
-  cap_broadcast_blocks(lp);
 
 #ifdef CUDA_DEBUG
   std::cerr << "[RunPTXBroadcastTask] local volume=" << volume << " dim=" << dim
@@ -694,6 +675,7 @@ void register_kernel_state_size(uint64_t st_size) {
 }
 
 void wrap_cuda_methods(jlcxx::Module &mod) {
+  mod.set_const("NATIVE_BROADCAST_TILE_ITEMS", ufi::broadcast_items_per_thread);
   mod.method("add_xyz_scalars", &add_xyz_scalars);
   mod.method("add_scalar_from_ptr", &add_scalar_from_ptr);
   mod.method("register_kernel_state_size", &register_kernel_state_size);

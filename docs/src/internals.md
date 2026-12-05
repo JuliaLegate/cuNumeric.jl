@@ -10,8 +10,26 @@ enabled, a GPU is present and the tree is eligible, cuNumeric flattens it,
 generates a CUDA.jl kernel and launches it as a Legate task. Otherwise each
 operation dispatches as a single cuPyNumeric operation in the Legate runtime.
 
+Fused kernels traverse bounded tiles of neighboring elements. The native launch
+grid grows with each GPU's local array partition; it has no occupancy-based
+block cap. The current tile width is eight elements per thread, an empirical
+internal choice rather than a hardware limit. CUDA's occupancy calculation
+supplies a thread budget, choosing the smallest block size when multiple sizes provide the same resident thread count.
+This selection queries kernel resources and does not time trial launches.
+
+All shapes use the same tiled traversal. A conservative check of the global
+shape proves when a single tile per block covers every local partition within
+CUDA's grid limits. That fact is encoded in the kernel's type, allowing the
+compiler to remove the outer coverage loops. Otherwise those loops remain,
+including when using an older native wrapper that can cap the grid.
+Single and sibling outputs share the same traversal kernels, with their
+per-element operations specialized separately. Coverage selection returns one
+of two concrete types; a function boundary keeps cached plan lookup
+allocation-free. Cache misses cross a separate inference boundary so compiling
+a new expression does not infer the compiler pipeline for both coverage types.
+
 Usage: [Kernel Fusion](./perf/kernel_fusion.md). Source: `src/ndarray/broadcast.jl`,
-`src/ndarray/broadcast_fusion.jl`.
+`src/ndarray/broadcast_fusion.jl`, `src/ndarray/broadcast_tiling.jl`.
 
 ## `@accelerate`
 
