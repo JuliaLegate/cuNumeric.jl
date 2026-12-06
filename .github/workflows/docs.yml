@@ -8,6 +8,11 @@ on:
     paths:
       - '.github/workflows/docs.yml'
       - '.github/workflows/docs-tags.yml'
+      - '.buildkite/install_cmake.sh'
+      - 'scripts/wrapper_changed.sh'
+      - 'lib/cunumeric_jl_wrapper/**'
+      - 'deps/**'
+      - 'Project.toml'
       - 'src/**'
       - 'docs/**'
       - 'README.md'
@@ -25,12 +30,29 @@ jobs:
     runs-on: ubuntu-latest
     env:
       LEGATE_AUTO_CONFIG: 0
+      JULIA_PKG_PRECOMPILE_AUTO: 0
     steps:
       - uses: actions/checkout@v4
+      - name: Compare wrapper against the released JLL source
+        id: wrapper-changes
+        shell: bash
+        run: |
+          if scripts/wrapper_changed.sh; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [[ "$status" -eq 1 ]]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              exit "$status"
+            fi
+          fi
       - uses: julia-actions/setup-julia@v2
         with:
           version: '1.11'
       - uses: julia-actions/cache@v2
+        with:
+          cache-name: julia-docs-source-wrapper-${{ steps.wrapper-changes.outputs.changed }}
 
       - name: Setup cuNumeric.jl
         run: |
@@ -44,6 +66,22 @@ jobs:
           julia --color=yes --project=docs -e '
             using Pkg
             Pkg.instantiate()'
+      - name: Build matching native wrapper
+        if: steps.wrapper-changes.outputs.changed == 'true'
+        env:
+          LEGATE_WRAPPER_ENABLE_CUDA: OFF
+          LEGATE_SKIP_RUNTIME: "true"
+        run: |
+          source .buildkite/install_cmake.sh
+          # Cached native bindings must not refer to a previous source build.
+          DEPOT="$(julia --startup-file=no -e 'print(DEPOT_PATH[1])')"
+          rm -rf "$DEPOT"/packages/{cunumeric_jl_wrapper_jll,legate_jl_wrapper_jll}/*/override \
+                 "$DEPOT"/compiled/v*/{cuNumeric,Legate,cunumeric_jl_wrapper_jll,legate_jl_wrapper_jll}
+          julia --color=yes --threads=2 --project=docs -e '
+              using Pkg, CNPreferences
+              CNPreferences.use_developer_mode()
+              Pkg.build("cuNumeric")
+          '
       - name: Build documentation
         run: julia --color=yes --project=docs docs/make.jl
         env:
