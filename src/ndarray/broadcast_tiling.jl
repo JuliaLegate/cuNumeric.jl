@@ -32,6 +32,14 @@ end
 @inline _broadcast_grid_stride(axis) =
     Int(getproperty(CUDACore.gridDim(), axis)) * Int(getproperty(CUDACore.blockDim(), axis))
 
+# Keep each traversal's loop bound constant behind a uniform launch-wide branch.
+# Native launch chooses one item only by expanding the grid enough to cover
+# the local extent. Otherwise keep the original bounded row tile, including
+# capped grids whose remaining work is covered by the existing outer loops.
+# A comparison, rather than a division, keeps this uniform per-launch choice cheap.
+@inline _broadcast_tile_items(extent::Int, grid_coverage::Int) =
+    ifelse(extent <= grid_coverage, 1, _BROADCAST_TILE_ITEMS)
+
 struct TiledBroadcastKernel{S,C}
     inner::S
     coverage::C
@@ -57,40 +65,53 @@ end
     return (_broadcast_outer_coordinates(quotient + 1, Base.front(dims))..., remainder + 1)
 end
 
+@inline function _broadcast_outer_rows!(
+    spec, args, policy, coverage::Val{C}, ::Val{ITEMS}
+) where {C,ITEMS}
+    dest = getfield(args, 1)
+    @inbounds begin
+        dims = size(dest)
+        outer_dims = Base.front(dims)
+        rows = prod(outer_dims)
+        height = Int(CUDACore.blockDim().y)
+        # Widen each factor before combining Y and Z; blockDim.z is one.
+        tile =
+            (Int(CUDACore.blockIdx().y) - 1) +
+            (Int(CUDACore.blockIdx().z) - 1) * Int(CUDACore.gridDim().y)
+        row_first = tile * height * ITEMS + Int(CUDACore.threadIdx().y)
+        col =
+            (Int(CUDACore.blockIdx().x) - 1) * Int(CUDACore.blockDim().x) +
+            Int(CUDACore.threadIdx().x)
+        while col <= last(dims)
+            tile_first = row_first
+            while _broadcast_complete(coverage) || tile_first <= rows
+                tile_last = min(rows, tile_first + (ITEMS - 1) * height)
+                row = tile_first
+                while row <= tile_last
+                    I = CartesianIndex((_broadcast_outer_coordinates(row, outer_dims)..., col))
+                    _broadcast_apply!(spec, args, I, policy)
+                    row += height
+                end
+                _broadcast_complete(coverage) && break
+                tile_first +=
+                    _broadcast_grid_stride(:y) *
+                    Int(CUDACore.gridDim().z) * ITEMS
+            end
+            _broadcast_complete(coverage) && break
+            col += _broadcast_grid_stride(:x)
+        end
+    end
+end
+
 function make_outer_row_broadcast_kernel(spec, policy::FixedOffsets, coverage::Val{C}) where {C}
     @kernel unsafe_indices = true function broadcast_kernel_outer_rows(args...)
         dest = getfield(args, 1)
-        @inbounds begin
-            dims = size(dest)
-            outer_dims = Base.front(dims)
-            rows = prod(outer_dims)
-            height = Int(CUDACore.blockDim().y)
-            # Widen each factor before combining Y and Z; blockDim.z is one.
-            tile =
-                (Int(CUDACore.blockIdx().y) - 1) +
-                (Int(CUDACore.blockIdx().z) - 1) * Int(CUDACore.gridDim().y)
-            row_first = tile * height * _BROADCAST_TILE_ITEMS + Int(CUDACore.threadIdx().y)
-            col =
-                (Int(CUDACore.blockIdx().x) - 1) * Int(CUDACore.blockDim().x) +
-                Int(CUDACore.threadIdx().x)
-            while col <= last(dims)
-                tile_first = row_first
-                while _broadcast_complete(coverage) || tile_first <= rows
-                    tile_last = min(rows, tile_first + (_BROADCAST_TILE_ITEMS - 1) * height)
-                    row = tile_first
-                    while row <= tile_last
-                        I = CartesianIndex((_broadcast_outer_coordinates(row, outer_dims)..., col))
-                        _broadcast_apply!(spec, args, I, policy)
-                        row += height
-                    end
-                    _broadcast_complete(coverage) && break
-                    tile_first +=
-                        _broadcast_grid_stride(:y) *
-                        Int(CUDACore.gridDim().z) * _BROADCAST_TILE_ITEMS
-                end
-                _broadcast_complete(coverage) && break
-                col += _broadcast_grid_stride(:x)
-            end
+        extent = prod(Base.front(size(dest)))
+        covered = _broadcast_grid_stride(:y) * Int(CUDACore.gridDim().z)
+        if _broadcast_tile_items(extent, covered) == 1
+            _broadcast_outer_rows!(spec, args, policy, coverage, Val(1))
+        else
+            _broadcast_outer_rows!(spec, args, policy, coverage, Val(_BROADCAST_TILE_ITEMS))
         end
     end
     return broadcast_kernel_outer_rows
@@ -112,26 +133,37 @@ end
 end
 
 # The outer coverage loops disappear when one tile per block is sufficient.
+@inline function _broadcast_linear!(
+    spec, args, policy, coverage::Val{C}, ::Val{ITEMS}
+) where {C,ITEMS}
+    dest = getfield(args, 1)
+    @inbounds begin
+        width = Int(CUDACore.blockDim().x)
+        tile_first =
+            (Int(CUDACore.blockIdx().x) - 1) * width * ITEMS +
+            Int(CUDACore.threadIdx().x)
+        while _broadcast_complete(coverage) || tile_first <= length(dest)
+            tile_last = min(length(dest), tile_first + (ITEMS - 1) * width)
+            I = tile_first
+            while I <= tile_last
+                _broadcast_apply!(spec, args, I, policy)
+                I += width
+            end
+            _broadcast_complete(coverage) && break
+            tile_first += _broadcast_grid_stride(:x) * ITEMS
+        end
+    end
+end
+
 function make_tiled_broadcast_kernel(
     spec, ::Val{1}, policy::FixedOffsets, coverage::Val{C}
 ) where {C}
     @kernel unsafe_indices = true function broadcast_kernel_linear_splat(args...)
         dest = getfield(args, 1)
-        @inbounds begin
-            width = Int(CUDACore.blockDim().x)
-            tile_first =
-                (Int(CUDACore.blockIdx().x) - 1) * width * _BROADCAST_TILE_ITEMS +
-                Int(CUDACore.threadIdx().x)
-            while _broadcast_complete(coverage) || tile_first <= length(dest)
-                tile_last = min(length(dest), tile_first + (_BROADCAST_TILE_ITEMS - 1) * width)
-                I = tile_first
-                while I <= tile_last
-                    _broadcast_apply!(spec, args, I, policy)
-                    I += width
-                end
-                _broadcast_complete(coverage) && break
-                tile_first += _broadcast_grid_stride(:x) * _BROADCAST_TILE_ITEMS
-            end
+        if _broadcast_tile_items(length(dest), _broadcast_grid_stride(:x)) == 1
+            _broadcast_linear!(spec, args, policy, coverage, Val(1))
+        else
+            _broadcast_linear!(spec, args, policy, coverage, Val(_BROADCAST_TILE_ITEMS))
         end
     end
     return broadcast_kernel_linear_splat
@@ -145,45 +177,56 @@ end
 
 # Direct 3D coordinates avoid the decoder cost measured for small and
 # singleton-heavy arrays. This is a rank specialization, not a second protocol.
+@inline function _broadcast_cartesian_3d!(
+    spec, args, policy, coverage::Val{C}, ::Val{ITEMS}
+) where {C,ITEMS}
+    dest = getfield(args, 1)
+    @inbounds begin
+        height = Int(CUDACore.blockDim().y)
+        row_first =
+            (Int(CUDACore.blockIdx().y) - 1) * height * ITEMS +
+            Int(CUDACore.threadIdx().y)
+        plane_first =
+            (Int(CUDACore.blockIdx().z) - 1) * Int(CUDACore.blockDim().z) +
+            Int(CUDACore.threadIdx().z)
+        col =
+            (Int(CUDACore.blockIdx().x) - 1) * Int(CUDACore.blockDim().x) +
+            Int(CUDACore.threadIdx().x)
+        while col <= size(dest, 3)
+            plane = plane_first
+            while plane <= size(dest, 1)
+                tile_first = row_first
+                while _broadcast_complete(coverage) || tile_first <= size(dest, 2)
+                    tile_last = min(
+                        size(dest, 2), tile_first + (ITEMS - 1) * height
+                    )
+                    row = tile_first
+                    while row <= tile_last
+                        I = CartesianIndex(plane, row, col)
+                        _broadcast_apply!(spec, args, I, policy)
+                        row += height
+                    end
+                    _broadcast_complete(coverage) && break
+                    tile_first += _broadcast_grid_stride(:y) * ITEMS
+                end
+                _broadcast_complete(coverage) && break
+                plane += _broadcast_grid_stride(:z)
+            end
+            _broadcast_complete(coverage) && break
+            col += _broadcast_grid_stride(:x)
+        end
+    end
+end
+
 function make_tiled_broadcast_kernel(
     spec, ::Val{3}, policy::FixedOffsets, coverage::Val{C}
 ) where {C}
     @kernel unsafe_indices = true function broadcast_kernel_cartesian_3d_splat(args...)
         dest = getfield(args, 1)
-        @inbounds begin
-            height = Int(CUDACore.blockDim().y)
-            row_first =
-                (Int(CUDACore.blockIdx().y) - 1) * height * _BROADCAST_TILE_ITEMS +
-                Int(CUDACore.threadIdx().y)
-            plane_first =
-                (Int(CUDACore.blockIdx().z) - 1) * Int(CUDACore.blockDim().z) +
-                Int(CUDACore.threadIdx().z)
-            col =
-                (Int(CUDACore.blockIdx().x) - 1) * Int(CUDACore.blockDim().x) +
-                Int(CUDACore.threadIdx().x)
-            while col <= size(dest, 3)
-                plane = plane_first
-                while plane <= size(dest, 1)
-                    tile_first = row_first
-                    while _broadcast_complete(coverage) || tile_first <= size(dest, 2)
-                        tile_last = min(
-                            size(dest, 2), tile_first + (_BROADCAST_TILE_ITEMS - 1) * height
-                        )
-                        row = tile_first
-                        while row <= tile_last
-                            I = CartesianIndex(plane, row, col)
-                            _broadcast_apply!(spec, args, I, policy)
-                            row += height
-                        end
-                        _broadcast_complete(coverage) && break
-                        tile_first += _broadcast_grid_stride(:y) * _BROADCAST_TILE_ITEMS
-                    end
-                    _broadcast_complete(coverage) && break
-                    plane += _broadcast_grid_stride(:z)
-                end
-                _broadcast_complete(coverage) && break
-                col += _broadcast_grid_stride(:x)
-            end
+        if _broadcast_tile_items(size(dest, 2), _broadcast_grid_stride(:y)) == 1
+            _broadcast_cartesian_3d!(spec, args, policy, coverage, Val(1))
+        else
+            _broadcast_cartesian_3d!(spec, args, policy, coverage, Val(_BROADCAST_TILE_ITEMS))
         end
     end
     return broadcast_kernel_cartesian_3d_splat

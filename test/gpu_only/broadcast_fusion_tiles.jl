@@ -23,7 +23,7 @@ using cuNumeric, Test, Random
         cuNumeric.TiledBroadcastKernel{typeof(spec),Val{false}},
     }
     @test (@inferred choices cuNumeric._broadcast_launch_spec(spec, (8, 8))) === selected
-    @test cuNumeric.BROADCAST_LAUNCH_VERSION == 2
+    @test cuNumeric.BROADCAST_LAUNCH_VERSION == 3
     row_limit = 65535^2 * 8
     @test fits((row_limit, 1))
     @test !fits((row_limit + 1, 1))

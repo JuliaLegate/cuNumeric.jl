@@ -32,6 +32,7 @@
 #include "ptx.h"
 #include "broadcast_offsets.h"
 #include "broadcast_launch.h"
+#include "broadcast_occupancy.h"
 #include "types.h"
 #include "ufi.h"
 
@@ -64,22 +65,47 @@ struct FunctionKeyEqual {
   }
 };
 
-using FunctionMap = std::unordered_map<FunctionKey, CUfunction, FunctionKeyHash,
+struct LoadedFunction {
+  CUfunction handle;
+  BroadcastOccupancy occupancy;
+};
+
+using FunctionMap = std::unordered_map<FunctionKey, LoadedFunction, FunctionKeyHash,
                                        FunctionKeyEqual>;
 
-static legate::ProcLocalStorage<FunctionMap> cufunction_ptr{};
+struct ProcessorPTXState {
+  FunctionMap functions;
+  std::uint32_t multiprocessors;
+};
+static legate::ProcLocalStorage<ProcessorPTXState> cufunction_ptr{};
 
-CUfunction lookup_ptx(const std::string &name, cudaStream_t stream) {
+CUfunction lookup_ptx(const std::string &name, cudaStream_t stream,
+                      std::uint32_t threads, std::uint64_t* resident_blocks) {
   CUcontext ctx;
   if (cuStreamGetCtx(stream, &ctx) != CUDA_SUCCESS)
     throw std::runtime_error("PTX: could not get the task CUDA context");
   if (!cufunction_ptr.has_value())
     throw std::runtime_error("PTX: no modules loaded on this processor");
-  auto &functions = cufunction_ptr.get();
+  auto &state = cufunction_ptr.get();
+  auto &functions = state.functions;
   auto it = functions.find({ctx, name});
   if (it == functions.end())
     throw std::runtime_error("PTX: missing kernel " + name);
-  return it->second;
+  auto &function = it->second;
+  if (resident_blocks != nullptr) {
+    if (threads == 0 || state.multiprocessors == 0)
+      throw std::runtime_error("PTX: invalid broadcast occupancy inputs");
+    *resident_blocks = function.occupancy.get(threads, [&](std::uint32_t count) {
+      cudaStream_t stream_ = stream;
+      int active_blocks = 0;
+      DRIVER_ERROR_CHECK(cuOccupancyMaxActiveBlocksPerMultiprocessor(
+          &active_blocks, function.handle, count, 0));
+      if (active_blocks <= 0)
+        throw std::runtime_error("PTX: broadcast kernel has no resident blocks");
+      return std::uint64_t{state.multiprocessors} * active_blocks;
+    });
+  }
+  return function.handle;
 }
 
 #ifdef CUDA_DEBUG
@@ -345,7 +371,18 @@ struct BroadcastLaunch {
     const auto extents = shape.hi - shape.lo + legate::Point<D>::ONES();
     std::array<std::uint64_t, D> dims;
     for (int i = 0; i < D; ++i) dims[i] = extents[i];
-    return broadcast_launch_dims(lp, dims);
+    const auto budget = lp.tx;
+    if (!broadcast_launch_dims(lp, dims)) return false;
+    std::uint64_t resident_blocks;
+    lp.func = lookup_ptx(lp.kernel_name, lp.stream, lp.tx * lp.ty * lp.tz,
+                         &resident_blocks);
+    // Preserve row batching unless its grid cannot fill one resident wave.
+    // This uses resources of the actual loaded function and local GPU tile.
+    if (broadcast_underfills(lp, resident_blocks)) {
+      lp.tx = budget;
+      return broadcast_launch_dims(lp, dims, 1);
+    }
+    return true;
   }
 };
 
@@ -409,7 +446,6 @@ static void launch_broadcast_variant(legate::TaskContext &context,
   lp.tx = variant.threads;
   memcpy(buffer.data() + padded_bytes_kernel_state, variant.ctx.ptr(), variant.ctx.size());
   // Resolve only the selected function, using its own context and budget.
-  lp.func = lookup_ptx(lp.kernel_name, lp.stream);
   const auto out = context.output(0);
   if (!legate::dim_dispatch(out.dim(), BroadcastLaunch{}, lp, out)) return;
   launch_kernel(lp, buffer, size);
@@ -454,14 +490,17 @@ static void launch_broadcast_variant(legate::TaskContext &context,
 
   FunctionKey key = std::make_pair(ctx, kernel_name);
 
-  FunctionMap &fmap = [&]() -> FunctionMap & {
-    if (cufunction_ptr.has_value()) {
-      return cufunction_ptr.get();
-    } else {
-      cufunction_ptr.emplace(FunctionMap{});
-      return cufunction_ptr.get();
-    }
-  }();
+  if (!cufunction_ptr.has_value()) {
+    CUdevice device;
+    int multiprocessors = 0;
+    DRIVER_ERROR_CHECK(cuCtxGetDevice(&device));
+    DRIVER_ERROR_CHECK(cuDeviceGetAttribute(
+        &multiprocessors, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device));
+    if (multiprocessors <= 0) throw std::runtime_error("PTX: invalid GPU SM count");
+    cufunction_ptr.emplace(ProcessorPTXState{
+        FunctionMap{}, static_cast<std::uint32_t>(multiprocessors)});
+  }
+  auto &fmap = cufunction_ptr.get().functions;
 
   auto it = fmap.find(key);
   if (!(it == fmap.end())) {
@@ -523,7 +562,7 @@ static void launch_broadcast_variant(legate::TaskContext &context,
   result = cuModuleGetFunction(&hfunc, module, kernel_name.c_str());
   assert(result == CUDA_SUCCESS);
 
-  fmap[key] = hfunc;
+  fmap[key] = LoadedFunction{hfunc};
 
 #ifdef CUDA_DEBUG
   fprintf(stderr, "placed function :%p\n", hfunc);

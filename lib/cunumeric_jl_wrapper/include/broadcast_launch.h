@@ -7,7 +7,7 @@
 namespace ufi {
 
 // Shared with Julia; one supported launch contract for all broadcast ranks.
-inline constexpr std::uint32_t broadcast_launch_version = 2;
+inline constexpr std::uint32_t broadcast_launch_version = 3;
 inline constexpr std::uint32_t broadcast_items_per_thread = 8;
 
 // CUDA per-axis launch limits.
@@ -29,8 +29,11 @@ inline std::uint32_t broadcast_blocks(std::uint64_t n, std::uint64_t threads,
 // outer dimensions into Y/Z row tiles. Capped grids retain coverage loops.
 // This pure helper is also tested without CUDA or Legate.
 template <typename Launch, std::size_t N>
-bool broadcast_launch_dims(Launch &lp, const std::array<std::uint64_t, N> &dims) {
+bool broadcast_launch_dims(Launch &lp, const std::array<std::uint64_t, N> &dims,
+                           std::uint32_t items = broadcast_items_per_thread) {
   static_assert(N >= 1 && N <= 6);
+  // Only these two layouts can be inferred by the device traversal.
+  if (items != 1 && items != broadcast_items_per_thread) return false;
   for (auto extent : dims)
     if (extent == 0) return false;
   const std::uint32_t budget = std::max(lp.tx, 1u);
@@ -38,7 +41,7 @@ bool broadcast_launch_dims(Launch &lp, const std::array<std::uint64_t, N> &dims)
   lp.tx = static_cast<std::uint32_t>(std::min<std::uint64_t>(budget, cols));
   lp.ty = lp.tz = lp.by = lp.bz = 1;
   if constexpr (N == 1) {
-    lp.bx = broadcast_blocks(cols, std::uint64_t{lp.tx} * broadcast_items_per_thread,
+    lp.bx = broadcast_blocks(cols, std::uint64_t{lp.tx} * items,
                              cuda_max_grid_x);
   } else {
     std::uint64_t rows = 1;
@@ -51,7 +54,7 @@ bool broadcast_launch_dims(Launch &lp, const std::array<std::uint64_t, N> &dims)
         std::min<std::uint64_t>(budget / lp.tx, rows));
     lp.bx = broadcast_blocks(cols, lp.tx, cuda_max_grid_x);
     const auto tiles = broadcast_ceil_div(
-        rows, std::uint64_t{lp.ty} * broadcast_items_per_thread);
+        rows, std::uint64_t{lp.ty} * items);
     lp.by = static_cast<std::uint32_t>(std::min(tiles, cuda_max_grid_yz));
     if constexpr (N == 3) {
       lp.tz = static_cast<std::uint32_t>(
@@ -62,6 +65,12 @@ bool broadcast_launch_dims(Launch &lp, const std::array<std::uint64_t, N> &dims)
     }
   }
   return true;
+}
+
+// All three capped dimensions fit in uint64_t when multiplied together.
+template <typename Launch>
+bool broadcast_underfills(const Launch &lp, std::uint64_t resident_blocks) {
+  return std::uint64_t{lp.bx} * lp.by * lp.bz < resident_blocks;
 }
 
 }  // namespace ufi
