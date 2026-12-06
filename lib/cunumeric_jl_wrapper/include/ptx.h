@@ -22,6 +22,8 @@ struct CuStridedDeviceArray {
 
 // Shared by all PTX task launchers; modules remain in the existing
 // processor-local cache populated by LoadPTXTask.
-CUfunction lookup_ptx(const std::string& name, cudaStream_t stream);
+CUfunction lookup_ptx(const std::string& name, cudaStream_t stream,
+                      std::uint32_t threads = 0,
+                      std::uint64_t* resident_blocks = nullptr);
 }  // namespace ufi
 #endif

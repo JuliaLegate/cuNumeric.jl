@@ -81,5 +81,10 @@ cache, and struct-array signatures stay wide-only.
 
 The policy applies to broadcasts written inside the macro; ordinary function
 calls do not inherit it. CPU execution and unsupported broadcasts keep their
-existing behavior. Adaptive GPU execution requires a wrapper build exposing
-`RUN_PTX_BROADCAST_ADAPTIVE`; an older wrapper reports a rebuild/update error.
+existing behavior. This version requires a native wrapper built from the same
+checkout, with broadcast launch version 2. Older wrappers are rejected when
+loading cuNumeric; rebuild `lib/cunumeric_jl_wrapper` or install a matching JLL.
+
+The launcher chooses traversal by rank: linear tiles for 1D, direct Cartesian
+coordinates for 3D, and flattened outer-row tiles for 2D and ranks 4–6. This
+preserves the measured 3D fast path without retaining older launch protocols.

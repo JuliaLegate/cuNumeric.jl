@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "accessors.h"
+#include "broadcast_launch.h"
 #include "cupynumeric.h"
 #include "cupynumeric/operators.h"
 #include "jlcxx/jlcxx.hpp"
@@ -157,6 +158,10 @@ static void submit_mapreduce(CN_NDArray* input, CN_NDArray* accumulator,
 #endif
 
 JLCXX_MODULE define_julia_module(jlcxx::Module& mod) {
+  mod.set_const("BROADCAST_LAUNCH_VERSION", ufi::broadcast_launch_version);
+  mod.set_const("NATIVE_BROADCAST_TILE_ITEMS", ufi::broadcast_items_per_thread);
+  mod.set_const("NATIVE_CUDA_MAX_GRID_X", ufi::cuda_max_grid_x);
+  mod.set_const("NATIVE_CUDA_MAX_GRID_YZ", ufi::cuda_max_grid_yz);
   wrap_unary_ops(mod);
   wrap_binary_ops(mod);
   wrap_unary_reds(mod);

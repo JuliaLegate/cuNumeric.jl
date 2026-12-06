@@ -151,6 +151,12 @@ end
 
 @wrapmodule(() -> CUPYNUMERIC_WRAPPER_LIB_PATH)
 
+# Validate once at load time, before any mismatched kernel can be submitted.
+isdefined(@__MODULE__, :BROADCAST_LAUNCH_VERSION) && BROADCAST_LAUNCH_VERSION == 3 || error(
+    "cuNumeric requires native broadcast launch version 3. " *
+    "Rebuild lib/cunumeric_jl_wrapper from this checkout or install a matching wrapper JLL.",
+)
+
 # custom GC
 include("memory.jl")
 
