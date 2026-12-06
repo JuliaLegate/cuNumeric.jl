@@ -417,21 +417,27 @@ end
 function _broadcast_plan(spec, arrays::Tuple, policy::BroadcastOffsetPolicy)
     policy = _effective_offset_policy(policy, arrays)
     launch_spec = _broadcast_launch_spec(spec, size(first(arrays)))
-    return _broadcast_plan_for_launch(launch_spec, arrays, policy)
+    return _broadcast_plan_for_launch(launch_spec, typeof(arrays), policy)
 end
 
 # Keep the cache key concrete after choosing one of the two coverage types.
+# Only types are needed here; passing array values can box their tuple at this boundary.
 @noinline function _broadcast_plan_for_launch(
-    spec::S, arrays::Tuple, policy::P
-) where {S,P<:BroadcastOffsetPolicy}
-    argtypes = map(map_cuda_type, typeof.(arrays))
+    spec::S, ::Type{A}, policy::P
+) where {S,A<:Tuple,P<:BroadcastOffsetPolicy}
+    argtypes = map(map_cuda_type, fieldtypes(A))
     # A canonical type key avoids boxing a nested tuple during Dict collision
     # handling. Its components already depend only on types, never on sizes.
     key = Tuple{S,Tuple{argtypes...},P}
     lock(_BROADCAST_CACHE_LOCK) do
-        return get!(_BROADCAST_PLAN_CACHE, key) do
-            return _broadcast_plan_miss(spec, argtypes, policy)
+        # A get! callback capturing argtypes allocates even on cache hits in
+        # Julia 1.10/1.11. Keep the miss path behind an explicit lookup instead.
+        plan = get(_BROADCAST_PLAN_CACHE, key, nothing)
+        if plan === nothing
+            plan = _broadcast_plan_miss(spec, argtypes, policy)
+            _BROADCAST_PLAN_CACHE[key] = plan
         end
+        return plan
     end
 end
 

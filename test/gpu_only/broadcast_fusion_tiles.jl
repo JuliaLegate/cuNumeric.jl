@@ -65,10 +65,10 @@ end
         covered = cuNumeric._broadcast_plan(spec, (a, a), policy)
         @test covered === cuNumeric._broadcast_plan(spec, (b, b), policy)
         striding = cuNumeric._broadcast_plan_for_launch(
-            cuNumeric.TiledBroadcastKernel(spec, Val(false)), (a, a), policy)
+            cuNumeric.TiledBroadcastKernel(spec, Val(false)), typeof((a, a)), policy)
         @test covered !== striding
         @test striding === cuNumeric._broadcast_plan_for_launch(
-            cuNumeric.TiledBroadcastKernel(spec, Val(false)), (b, b), policy)
+            cuNumeric.TiledBroadcastKernel(spec, Val(false)), typeof((b, b)), policy)
         foreach(cuNumeric.destroy!, (a, b))
     end
 end
