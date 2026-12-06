@@ -370,8 +370,8 @@ _always_inline(::MultiBroadcastKernel) = true
 
 include("broadcast_tiling.jl")
 
-const _BROADCAST_PLAN_CACHE = Dict{Any,Any}()
-const _BROADCAST_VARIANT_CACHE = Dict{Any,Any}()
+const _BROADCAST_PLAN_CACHE = Dict{DataType,Any}()
+const _BROADCAST_VARIANT_CACHE = Dict{DataType,Any}()
 const _BROADCAST_CACHE_LOCK = ReentrantLock()
 
 function _compile_broadcast(spec, argtypes, policy::FixedOffsets)
@@ -391,7 +391,7 @@ end
 # Called only on a plan miss, under the same lock. Fixed variants are shared
 # between plans so default-then-aggressive compiles the wide kernel only once.
 function _broadcast_variant(spec, argtypes, policy::FixedOffsets)
-    key = (typeof(spec), argtypes, typeof(policy))
+    key = Tuple{typeof(spec),Tuple{argtypes...},typeof(policy)}
     return get!(_BROADCAST_VARIANT_CACHE, key) do
         return _compile_broadcast(spec, argtypes, policy)
     end
@@ -400,7 +400,6 @@ function _build_broadcast_plan(spec, argtypes, p::FixedOffsets)
     return FixedBroadcastPlan(_broadcast_variant(spec, argtypes, p))
 end
 function _build_broadcast_plan(spec, argtypes, ::AdaptiveOffsets)
-    _require_adaptive_broadcast_wrapper()
     return AdaptiveBroadcastPlan(
         _broadcast_variant(spec, argtypes, FixedOffsets{Int64}()),
         _broadcast_variant(spec, argtypes, FixedOffsets{Int32}()),
@@ -426,7 +425,9 @@ end
     spec::S, arrays::Tuple, policy::P
 ) where {S,P<:BroadcastOffsetPolicy}
     argtypes = map(map_cuda_type, typeof.(arrays))
-    key = (S, argtypes, P)
+    # A canonical type key avoids boxing a nested tuple during Dict collision
+    # handling. Its components already depend only on types, never on sizes.
+    key = Tuple{S,Tuple{argtypes...},P}
     lock(_BROADCAST_CACHE_LOCK) do
         return get!(_BROADCAST_PLAN_CACHE, key) do
             return _broadcast_plan_miss(spec, argtypes, policy)
@@ -562,7 +563,7 @@ function _describe_fused_broadcast(
         println(io, "    ", rpad(string(i - 1), 4), _ndarray_debug_summary(nd), alias)
     end
     isempty(static_args) || field("static", join(repr.(static_args), ", "))
-    indexing = ndims(dest) in (2, 3) ? "cartesian" : "linear"
+    indexing = ndims(dest) == 1 ? "linear" : "cartesian"
     field(
         "launch",
         "host thread budget=$(fkm.threads), indexing=$indexing, " *
@@ -694,7 +695,6 @@ function fuse_broadcast_tree!(
 
     spec = SingleBroadcastKernel(bc.f, arg_plan, static_args, Val(ndims(dest)))
     plan = _broadcast_plan(spec, (dest, runtime_args...), policy)
-    fkm = _wide_kernel(plan)
     ndrange = size(dest)
 
     num_outputs = 1
@@ -747,7 +747,7 @@ function fuse_broadcast_tree!(
             actual_scalars,
             static_args,
             arg_map,
-            fkm,
+            _wide_kernel(plan),
             ndrange,
         )
     end
@@ -952,7 +952,7 @@ function _describe_fused_multi(
         println(io, "    ", rpad(string(i - 1), 4), _ndarray_debug_summary(nd))
     end
     isempty(actual_scalars) || field("scalars", join(repr.(actual_scalars), ", "))
-    indexing = ndims(out_arrs[1]) in (2, 3) ? "cartesian" : "linear"
+    indexing = ndims(out_arrs[1]) == 1 ? "linear" : "cartesian"
     field(
         "launch",
         "host thread budget=$threads, indexing=$indexing, num_outputs=$NOUT, " *
@@ -980,7 +980,6 @@ function _fused_multi_launch!(policy::BroadcastOffsetPolicy, out_arrs::Tuple, se
 
     spec = MultiBroadcastKernel(segs, static_args, Val(ndims(out_arrs[1])))
     plan = _broadcast_plan(spec, (out_arrs..., runtime_args...), policy)
-    threads = _wide_kernel(plan).threads
 
     # arg_map: kernel args in order (outputs..., runtime_args...).
     argmap = Int32[Int32(i) for i in 0:(NOUT - 1)]
@@ -1002,7 +1001,8 @@ function _fused_multi_launch!(policy::BroadcastOffsetPolicy, out_arrs::Tuple, se
     if BCAST_FUSION_DEBUG[]
         ndrange = ndims(out_arrs[1]) > 0 ? size(out_arrs[1]) : (1,)
         _describe_fused_multi(
-            out_arrs, seg_bcs, input_ndarrays, actual_scalars, argmap, threads, ndrange
+            out_arrs, seg_bcs, input_ndarrays, actual_scalars, argmap,
+            _wide_kernel(plan).threads, ndrange,
         )
     end
 

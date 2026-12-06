@@ -31,6 +31,7 @@
 #include "legion.h"
 #include "ptx.h"
 #include "broadcast_offsets.h"
+#include "broadcast_launch.h"
 #include "types.h"
 #include "ufi.h"
 
@@ -337,125 +338,18 @@ static inline void align8(char *&ptr) {
 //   CuStridedDeviceArray) val < 0 → scalar at index -(val + 1) in
 //   trailing scalars
 
-// Reuse each thread for a bounded neighboring tile, with a grid that grows
-// with the work. Export this width so Julia can prove complete tile coverage.
-static constexpr std::uint32_t broadcast_items_per_thread = 8;
-
-// CUDA per-axis launch limits.
-static constexpr std::uint64_t cuda_max_grid_x = 2147483647;
-static constexpr std::uint64_t cuda_max_grid_yz = 65535;
-static constexpr std::uint64_t cuda_max_block_z = 64;
-
-static void broadcast_launch_dims_from_tile(PTXLaunchParams &lp,
-                                            const legate::PhysicalArray &out) {
-  const std::uint32_t budget = std::max(lp.tx, 1u);
-  const int dim = out.dim();
-  // Cap before narrowing; Julia grid-stride loops cover the remaining elements.
-  const auto blocks = [](std::uint64_t n, std::uint32_t t,
-                         std::uint64_t limit) {
-    return static_cast<std::uint32_t>(std::min((n - 1) / t + 1, limit));
-  };
-
-  assert(dim > 0);
-
-  if (dim == 2) {
-    const auto shape = out.shape<2>();
-    const auto extents = shape.hi - shape.lo + legate::Point<2>::ONES();
-    const std::uint64_t rows = extents[0];
-    const std::uint64_t cols = extents[1];
-
-    assert(rows > 0 && cols > 0);
-
-    lp.tx = static_cast<std::uint32_t>(std::min<std::uint64_t>(budget, cols));
-    lp.ty = static_cast<std::uint32_t>(
-        std::min<std::uint64_t>(budget / lp.tx, rows));
-    lp.tz = 1;
-    lp.bx = blocks(cols, lp.tx, cuda_max_grid_x);
-    lp.by = blocks(rows, lp.ty * broadcast_items_per_thread, cuda_max_grid_yz);
-    lp.bz = 1;
-
-#ifdef CUDA_DEBUG
-    std::cerr << "[RunPTXBroadcastTask] local shape=" << rows << "x" << cols
-              << " -> blocks=(" << lp.bx << "," << lp.by << ") threads=("
-              << lp.tx << "," << lp.ty << ") budget=" << budget << std::endl;
-#endif
-    return;
+struct BroadcastLaunch {
+  template <int D>
+  bool operator()(PTXLaunchParams &lp, const legate::PhysicalArray &out) const {
+    const auto shape = out.shape<D>();
+    const auto extents = shape.hi - shape.lo + legate::Point<D>::ONES();
+    std::array<std::uint64_t, D> dims;
+    for (int i = 0; i < D; ++i) dims[i] = extents[i];
+    return broadcast_launch_dims(lp, dims);
   }
+};
 
-  if (dim == 3) {
-    const auto shape = out.shape<3>();
-    const auto extents = shape.hi - shape.lo + legate::Point<3>::ONES();
-    const std::uint64_t dim1 = extents[0];
-    const std::uint64_t dim2 = extents[1];
-    const std::uint64_t dim3 = extents[2];
-
-    assert(dim1 > 0 && dim2 > 0 && dim3 > 0);
-
-    lp.tx = static_cast<std::uint32_t>(std::min<std::uint64_t>(budget, dim3));
-    const std::uint32_t yz_budget = budget / lp.tx;
-    lp.ty =
-        static_cast<std::uint32_t>(std::min<std::uint64_t>(yz_budget, dim2));
-    const std::uint32_t z_budget = yz_budget / lp.ty;
-    lp.tz = static_cast<std::uint32_t>(
-        std::min<std::uint64_t>({z_budget, dim1, cuda_max_block_z}));
-    lp.bx = blocks(dim3, lp.tx, cuda_max_grid_x);
-    lp.by = blocks(dim2, lp.ty * broadcast_items_per_thread, cuda_max_grid_yz);
-    lp.bz = blocks(dim1, lp.tz, cuda_max_grid_yz);
-
-#ifdef CUDA_DEBUG
-    std::cerr << "[RunPTXBroadcastTask] local shape=" << dim1 << "x" << dim2
-              << "x" << dim3 << " -> blocks=(" << lp.bx << "," << lp.by << ","
-              << lp.bz << ") threads=(" << lp.tx << "," << lp.ty << "," << lp.tz
-              << ") budget=" << budget << std::endl;
-#endif
-    return;
-  }
-
-  std::uint64_t volume = 0;
-
-#define CU_BCAST_FILL_VOLUME(D)       \
-  do {                                \
-    volume = out.shape<D>().volume(); \
-  } while (0)
-
-  switch (dim) {
-    case 1:
-      CU_BCAST_FILL_VOLUME(1);
-      break;
-    case 4:
-      CU_BCAST_FILL_VOLUME(4);
-      break;
-    case 5:
-      CU_BCAST_FILL_VOLUME(5);
-      break;
-    case 6:
-      CU_BCAST_FILL_VOLUME(6);
-      break;
-    default:
-      assert(0 && "broadcast launch: unsupported array dim");
-      return;
-  }
-#undef CU_BCAST_FILL_VOLUME
-
-  assert(volume > 0);
-
-  const std::uint32_t threads =
-      static_cast<std::uint32_t>(std::min<std::uint64_t>(budget, volume));
-  lp.bx = blocks(volume, threads * broadcast_items_per_thread, cuda_max_grid_x);
-  lp.by = 1;
-  lp.bz = 1;
-  lp.tx = threads;
-  lp.ty = 1;
-  lp.tz = 1;
-
-#ifdef CUDA_DEBUG
-  std::cerr << "[RunPTXBroadcastTask] local volume=" << volume << " dim=" << dim
-            << " -> blocks=" << lp.bx << " threads=" << lp.tx
-            << " (budget=" << budget << ")" << std::endl;
-#endif
-}
-
-// Both broadcast tasks pack the same ABI. Eligibility is observed directly
+// All broadcast tasks pack the same ABI. Eligibility is observed directly
 // from each descriptor, before serialization; wide tasks instantiate a no-op.
 template <typename Offsets>
 static std::size_t pack_broadcast_arguments(legate::TaskContext &context,
@@ -516,7 +410,8 @@ static void launch_broadcast_variant(legate::TaskContext &context,
   memcpy(buffer.data() + padded_bytes_kernel_state, variant.ctx.ptr(), variant.ctx.size());
   // Resolve only the selected function, using its own context and budget.
   lp.func = lookup_ptx(lp.kernel_name, lp.stream);
-  broadcast_launch_dims_from_tile(lp, context.output(0));
+  const auto out = context.output(0);
+  if (!legate::dim_dispatch(out.dim(), BroadcastLaunch{}, lp, out)) return;
   launch_kernel(lp, buffer, size);
 }
 
@@ -544,7 +439,8 @@ static void launch_broadcast_variant(legate::TaskContext &context,
   AdaptiveOffsets offsets;
   std::vector<char> buffer;
   const auto size = pack_broadcast_arguments(context, 6, wide.ctx.size(), buffer, offsets);
-  launch_broadcast_variant(context, select_broadcast_variant(offsets, wide, narrow), buffer, size);
+  launch_broadcast_variant(context, select_broadcast_variant(offsets, wide, narrow),
+                           buffer, size);
 }
 
 // https://github.com/nv-legate/legate.pandas/blob/branch-22.01/src/udf/load_ptx.cc
@@ -648,9 +544,9 @@ inline void add_xyz_scalars(legate::AutoTask &task,
 
 inline void add_scalar_from_ptr(legate::AutoTask &task, void *ptr,
                                 size_t size) {
-  uint8_t *byte_ptr = static_cast<uint8_t *>(ptr);
-  std::vector<uint8_t> vec(byte_ptr, byte_ptr + size);
-  task.add_scalar_arg(legate::Scalar(vec));
+  // Scalar(Span) copies the bytes; the task must not borrow Julia-owned memory.
+  const auto bytes = legate::Span<const uint8_t>{static_cast<const uint8_t *>(ptr), size};
+  task.add_scalar_arg(legate::Scalar(bytes));
 }
 
 void gpu_sync() {
@@ -675,7 +571,6 @@ void register_kernel_state_size(uint64_t st_size) {
 }
 
 void wrap_cuda_methods(jlcxx::Module &mod) {
-  mod.set_const("NATIVE_BROADCAST_TILE_ITEMS", ufi::broadcast_items_per_thread);
   mod.method("add_xyz_scalars", &add_xyz_scalars);
   mod.method("add_scalar_from_ptr", &add_scalar_from_ptr);
   mod.method("register_kernel_state_size", &register_kernel_state_size);
@@ -683,8 +578,8 @@ void wrap_cuda_methods(jlcxx::Module &mod) {
   mod.method("extract_kernel_name", &extract_kernel_name);
   mod.set_const("LOAD_PTX", legate::LocalTaskID{ufi::TaskIDs::LOAD_PTX_TASK});
   mod.set_const("RUN_PTX", legate::LocalTaskID{ufi::TaskIDs::RUN_PTX_TASK});
-  mod.set_const("RUN_PTX_BROADCAST",
-                legate::LocalTaskID{ufi::TaskIDs::RUN_PTX_BROADCAST_TASK});
-  mod.set_const("RUN_PTX_BROADCAST_ADAPTIVE",
-                legate::LocalTaskID{ufi::TaskIDs::RUN_PTX_BROADCAST_ADAPTIVE_TASK});
+  mod.set_const("RUN_PTX_BROADCAST_V2",
+                legate::LocalTaskID{ufi::TaskIDs::RUN_PTX_BROADCAST_V2_TASK});
+  mod.set_const("RUN_PTX_BROADCAST_ADAPTIVE_V2",
+                legate::LocalTaskID{ufi::TaskIDs::RUN_PTX_BROADCAST_ADAPTIVE_V2_TASK});
 }

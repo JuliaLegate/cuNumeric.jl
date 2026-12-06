@@ -1,21 +1,24 @@
-# Older wrappers may cap the grid. The same tile traversal handles them,
-# retaining coverage loops instead of assuming one tile per block is sufficient.
-const _BROADCAST_TILED_LAUNCH = isdefined(@__MODULE__, :NATIVE_BROADCAST_TILE_ITEMS)
-const _BROADCAST_TILE_ITEMS = _BROADCAST_TILED_LAUNCH ? Int(NATIVE_BROADCAST_TILE_ITEMS) : 8
+# Rank selects the same traversal in Julia and the native launcher.
+# Coverage loops handle capped grids unless complete coverage is proven.
+const _BROADCAST_TILE_ITEMS = Int(NATIVE_BROADCAST_TILE_ITEMS)
+const _BROADCAST_MAX_GRID_X = Int(NATIVE_CUDA_MAX_GRID_X)
+const _BROADCAST_MAX_GRID_YZ = Int(NATIVE_CUDA_MAX_GRID_YZ)
 
 # Prove coverage using the global output shape and minimum block dimensions.
 # Local partitions cannot be larger, so this holds on every participating GPU.
 # Shapes beyond these conservative limits retain the outer tile-coverage loops.
 function _broadcast_grid_fits(dims::Tuple, items::Int)
     items > 0 || return false
-    if length(dims) == 2
-        return dims[1] <= 65535 * items && dims[2] <= 2147483647
+    if length(dims) == 1
+        return only(dims) <= _BROADCAST_MAX_GRID_X * items
     elseif length(dims) == 3
-        return dims[1] <= 65535 && dims[2] <= 65535 * items && dims[3] <= 2147483647
+        return dims[1] <= _BROADCAST_MAX_GRID_YZ &&
+               dims[2] <= _BROADCAST_MAX_GRID_YZ * items && dims[3] <= _BROADCAST_MAX_GRID_X
     end
-    # Checked division avoids overflow even for synthetic shape-only tests.
-    remaining = 2147483647 * items
-    for extent in dims
+    last(dims) <= _BROADCAST_MAX_GRID_X || return false
+    # Minimum block dimensions give a conservative, overflow-safe global proof.
+    remaining = _BROADCAST_MAX_GRID_YZ^2 * items
+    for extent in Base.front(dims)
         extent == 0 && return true
         extent > remaining && return false
         remaining = div(remaining, extent)
@@ -35,7 +38,7 @@ struct TiledBroadcastKernel{S,C}
 end
 _always_inline(s::TiledBroadcastKernel) = _always_inline(s.inner)
 function _broadcast_launch_spec(spec, dims::Tuple)
-    if _BROADCAST_TILED_LAUNCH && _broadcast_grid_fits(dims, _BROADCAST_TILE_ITEMS)
+    if _broadcast_grid_fits(dims, _BROADCAST_TILE_ITEMS)
         return TiledBroadcastKernel(spec, Val(true))
     end
     return TiledBroadcastKernel(spec, Val(false))
@@ -43,12 +46,58 @@ end
 function _broadcast_kernel(s::TiledBroadcastKernel, p::FixedOffsets)
     return make_tiled_broadcast_kernel(s.inner, s.inner.rank, p, s.coverage)
 end
-function _broadcast_kernel(s::Union{SingleBroadcastKernel,MultiBroadcastKernel}, p::FixedOffsets)
-    return make_tiled_broadcast_kernel(s, s.rank, p, Val(false))
+# Decode an outer-row ordinal in last-dimension-first order. The leading
+# coordinate is the remaining quotient: rank 2 therefore needs no division.
+@inline _broadcast_outer_coordinates(row::Int, ::Tuple{Int}) = (row,)
+@inline function _broadcast_outer_coordinates(row::Int, dims::Tuple)
+    index = _bitcast_uint(row - 1)
+    extent = _bitcast_uint(last(dims))
+    quotient = _bitcast_int(Core.Intrinsics.udiv_int(index, extent))
+    remainder = _bitcast_int(Core.Intrinsics.urem_int(index, extent))
+    return (_broadcast_outer_coordinates(quotient + 1, Base.front(dims))..., remainder + 1)
+end
+
+function make_outer_row_broadcast_kernel(spec, policy::FixedOffsets, coverage::Val{C}) where {C}
+    @kernel unsafe_indices = true function broadcast_kernel_outer_rows(args...)
+        dest = getfield(args, 1)
+        @inbounds begin
+            dims = size(dest)
+            outer_dims = Base.front(dims)
+            rows = prod(outer_dims)
+            height = Int(CUDACore.blockDim().y)
+            # Widen each factor before combining Y and Z; blockDim.z is one.
+            tile =
+                (Int(CUDACore.blockIdx().y) - 1) +
+                (Int(CUDACore.blockIdx().z) - 1) * Int(CUDACore.gridDim().y)
+            row_first = tile * height * _BROADCAST_TILE_ITEMS + Int(CUDACore.threadIdx().y)
+            col =
+                (Int(CUDACore.blockIdx().x) - 1) * Int(CUDACore.blockDim().x) +
+                Int(CUDACore.threadIdx().x)
+            while col <= last(dims)
+                tile_first = row_first
+                while _broadcast_complete(coverage) || tile_first <= rows
+                    tile_last = min(rows, tile_first + (_BROADCAST_TILE_ITEMS - 1) * height)
+                    row = tile_first
+                    while row <= tile_last
+                        I = CartesianIndex((_broadcast_outer_coordinates(row, outer_dims)..., col))
+                        _broadcast_apply!(spec, args, I, policy)
+                        row += height
+                    end
+                    _broadcast_complete(coverage) && break
+                    tile_first +=
+                        _broadcast_grid_stride(:y) *
+                        Int(CUDACore.gridDim().z) * _BROADCAST_TILE_ITEMS
+                end
+                _broadcast_complete(coverage) && break
+                col += _broadcast_grid_stride(:x)
+            end
+        end
+    end
+    return broadcast_kernel_outer_rows
 end
 
 # Traversal is shared by single and sibling outputs. Specialize only the work
-# at an index; these calls inline into each of the three rank-specific kernels.
+# at an index; these calls inline into the selected traversal.
 @inline function _broadcast_apply!(s::SingleBroadcastKernel, args, I, policy)
     values = _materialize_broadcast_args(s.args, Base.tail(args), s.static_args, I, policy)
     return _broadcast_store!(
@@ -64,7 +113,7 @@ end
 
 # The outer coverage loops disappear when one tile per block is sufficient.
 function make_tiled_broadcast_kernel(
-    spec, ::Val, policy::FixedOffsets, coverage::Val{C}
+    spec, ::Val{1}, policy::FixedOffsets, coverage::Val{C}
 ) where {C}
     @kernel unsafe_indices = true function broadcast_kernel_linear_splat(args...)
         dest = getfield(args, 1)
@@ -89,41 +138,13 @@ function make_tiled_broadcast_kernel(
 end
 
 function make_tiled_broadcast_kernel(
-    spec, ::Val{2}, policy::FixedOffsets, coverage::Val{C}
-) where {C}
-    @kernel unsafe_indices = true function broadcast_kernel_cartesian_splat(args...)
-        dest = getfield(args, 1)
-        @inbounds begin
-            height = Int(CUDACore.blockDim().y)
-            row_first =
-                (Int(CUDACore.blockIdx().y) - 1) * height * _BROADCAST_TILE_ITEMS +
-                Int(CUDACore.threadIdx().y)
-            col =
-                (Int(CUDACore.blockIdx().x) - 1) * Int(CUDACore.blockDim().x) +
-                Int(CUDACore.threadIdx().x)
-            while col <= size(dest, 2)
-                tile_first = row_first
-                while _broadcast_complete(coverage) || tile_first <= size(dest, 1)
-                    tile_last = min(
-                        size(dest, 1), tile_first + (_BROADCAST_TILE_ITEMS - 1) * height
-                    )
-                    row = tile_first
-                    while row <= tile_last
-                        I = CartesianIndex(row, col)
-                        _broadcast_apply!(spec, args, I, policy)
-                        row += height
-                    end
-                    _broadcast_complete(coverage) && break
-                    tile_first += _broadcast_grid_stride(:y) * _BROADCAST_TILE_ITEMS
-                end
-                _broadcast_complete(coverage) && break
-                col += _broadcast_grid_stride(:x)
-            end
-        end
-    end
-    return broadcast_kernel_cartesian_splat
+    spec, ::Val, policy::FixedOffsets, coverage::Val
+)
+    return make_outer_row_broadcast_kernel(spec, policy, coverage)
 end
 
+# Direct 3D coordinates avoid the decoder cost measured for small and
+# singleton-heavy arrays. This is a rank specialization, not a second protocol.
 function make_tiled_broadcast_kernel(
     spec, ::Val{3}, policy::FixedOffsets, coverage::Val{C}
 ) where {C}

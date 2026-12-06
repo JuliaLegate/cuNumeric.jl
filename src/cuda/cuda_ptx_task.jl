@@ -25,10 +25,7 @@ struct AdaptiveBroadcastPlan{W,N}
     function AdaptiveBroadcastPlan(wide::W, narrow::N) where {W,N}
         wide.cuda_task.argtypes == narrow.cuda_task.argtypes ||
             throw(ArgumentError("adaptive broadcast variants have different argument ABIs"))
-        (
-            typeof(wide.ctx) === typeof(narrow.ctx) && isbitstype(typeof(wide.ctx)) &&
-            sizeof(wide.ctx) == sizeof(narrow.ctx)
-        ) ||
+        (typeof(wide.ctx) === typeof(narrow.ctx) && isbitstype(typeof(wide.ctx))) ||
             throw(ArgumentError("adaptive broadcast variants have different context layouts"))
         return new{W,N}(wide, narrow)
     end
@@ -37,22 +34,16 @@ end
 _wide_kernel(p::FixedBroadcastPlan) = p.kernel
 _wide_kernel(p::AdaptiveBroadcastPlan) = p.wide
 
-function _require_adaptive_broadcast_wrapper()
-    isdefined(@__MODULE__, :RUN_PTX_BROADCAST_ADAPTIVE) || error(
-        "Adaptive GPU broadcast indexing requires an updated cuNumeric wrapper. " *
-        "Rebuild lib/cunumeric_jl_wrapper or update cuNumeric_jl_wrapper_jll.",
-    )
-    return nothing
-end
-
 function _launch_broadcast(plan::FixedBroadcastPlan, inputs, outputs, scalars)
     k = plan.kernel
-    return launch(k.cuda_task, inputs, outputs, scalars;
-        blocks=1, threads=k.threads, taskid=RUN_PTX_BROADCAST, ctx=k.ctx)
+    return Launch(k.cuda_task, inputs, outputs, scalars;
+        blocks=(1,), threads=(k.threads,),
+        taskid=RUN_PTX_BROADCAST_V2, ctx=k.ctx)
 end
 
-function _add_broadcast_context!(task, ctx)
+@inline function _add_broadcast_context!(task, ctx)
     ref = Ref(ctx)
+    # The native helper copies these bytes into an owned scalar before returning.
     GC.@preserve ref begin
         add_scalar_from_ptr(task, Base.unsafe_convert(Ptr{Cvoid}, ref), sizeof(ctx))
     end
@@ -60,9 +51,8 @@ function _add_broadcast_context!(task, ctx)
 end
 
 function _launch_broadcast(plan::AdaptiveBroadcastPlan, inputs, outputs, scalars)
-    _require_adaptive_broadcast_wrapper()
     rt = Legate.get_runtime()
-    task = LegateInternal.create_auto_task(rt, get_lib(), RUN_PTX_BROADCAST_ADAPTIVE)
+    task = LegateInternal.create_auto_task(rt, get_lib(), RUN_PTX_BROADCAST_ADAPTIVE_V2)
     input_vars = [_add_task_array!(LegateInternal.add_input, task, arr) for arr in inputs]
     output_vars = [_add_task_array!(LegateInternal.add_output, task, arr) for arr in outputs]
     # Explicit header: wide name/budget/context, narrow name/budget/context.
@@ -184,10 +174,7 @@ function Launch(kernel::CUDATask, inputs::Tuple{Vararg{NDArray}},
 
     # CompilerMetadata ctx for broadcast tasks (scalar 7, raw bytes)
     if !isnothing(ctx)
-        ref = Ref(ctx)
-        GC.@preserve ref begin
-            cuNumeric.add_scalar_from_ptr(task, Base.unsafe_convert(Ptr{Cvoid}, ref), sizeof(ctx))
-        end
+        _add_broadcast_context!(task, ctx)
     end
 
     # User-defined scalars
